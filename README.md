@@ -31,16 +31,6 @@ supported.
 See the [API guide](docs/api.md) for library integration and `inodex --help`
 for command-line usage.
 
-## QNX6
-
-The native Power-Safe reader supports little- and big-endian volumes, CRC-checked
-primary/backup superblock selection, indirect file data and long names. It uses
-bounded caches and reads on demand through the shared disk-image and partition APIs.
-Directory enumeration exposes allocated entries; deleted-file recovery and the
-Audi MMI variant are not implemented. On-disk offsets were cross-checked against
-Kevin Argueta's MIT-licensed QNX6Parser; long-name references address filesystem
-blocks rather than fixed 512-byte records.
-
 ## License
 
 [MIT](LICENSE).
