@@ -24,6 +24,8 @@ pub mod lef;
 pub mod logical;
 pub mod lznt1;
 mod ntfs;
+mod qnx6;
+pub use qnx6::Qnx6;
 pub mod security;
 mod ufs;
 pub mod yaffs2;
@@ -64,6 +66,7 @@ impl Default for Limits {
 #[serde(rename_all = "snake_case")]
 pub enum FsType {
     Ntfs,
+    Qnx6,
     Fat12,
     Fat16,
     Fat32,
@@ -154,6 +157,7 @@ pub struct FsInfo {
 
 pub enum FileSystem<'a> {
     Ntfs(Ntfs<'a>),
+    Qnx6(Qnx6<'a>),
     Fat(Fat<'a>),
     Ext(Ext<'a>),
     Exfat(Exfat<'a>),
@@ -195,6 +199,9 @@ impl<'a> FileSystem<'a> {
             if &boot[3..11] == b"EXFAT   " {
                 return Exfat::open(image, limits).map(Self::Exfat);
             }
+            if qnx6::detect(image)? {
+                return Qnx6::open(image, limits).map(Self::Qnx6);
+            }
             if boot[510..] == [0x55, 0xaa] && (boot[0] == 0xeb || boot[0] == 0xe9) {
                 return Fat::open(image, limits).map(Self::Fat);
             }
@@ -226,6 +233,7 @@ impl<'a> FileSystem<'a> {
     pub fn info(&self) -> &FsInfo {
         match self {
             Self::Ntfs(fs) => fs.info(),
+            Self::Qnx6(fs) => fs.info(),
             Self::Fat(fs) => fs.info(),
             Self::Ext(fs) => fs.info(),
             Self::Exfat(fs) => fs.info(),
@@ -238,6 +246,7 @@ impl<'a> FileSystem<'a> {
     pub fn metadata(&mut self, id: u64) -> Result<Metadata> {
         match self {
             Self::Ntfs(fs) => fs.metadata(id),
+            Self::Qnx6(fs) => fs.metadata(id),
             Self::Fat(fs) => fs.metadata(id),
             Self::Ext(fs) => fs.metadata(id),
             Self::Exfat(fs) => fs.metadata(id),
@@ -318,6 +327,7 @@ impl<'a> FileSystem<'a> {
     pub fn read_dir(&mut self, id: u64) -> Result<Vec<DirEntry>> {
         let mut entries = match self {
             Self::Ntfs(fs) => fs.read_dir(id),
+            Self::Qnx6(fs) => fs.read_dir(id),
             Self::Fat(fs) => fs.read_dir(id),
             Self::Ext(fs) => fs.read_dir(id),
             Self::Exfat(fs) => fs.read_dir(id),
@@ -338,6 +348,7 @@ impl<'a> FileSystem<'a> {
     ) -> Result<usize> {
         match self {
             Self::Ntfs(fs) => fs.read_file(id, stream, offset, buffer),
+            Self::Qnx6(fs) => fs.read_file(id, stream, offset, buffer),
             Self::Indexed(fs) => fs.read_file(id, stream, offset, buffer),
             Self::Logical(fs) => fs.read_file(id, stream, offset, buffer),
             Self::Snapshot(fs) => fs.read_file(id, stream, offset, buffer),
@@ -407,7 +418,9 @@ impl<'a> FileSystem<'a> {
                                 .iter()
                                 .any(|s| s.eq_ignore_ascii_case(component))
                     }
-                    Self::Ext(_) => entry.raw_name.as_deref() == Some(component.as_bytes()),
+                    Self::Ext(_) | Self::Qnx6(_) => {
+                        entry.raw_name.as_deref() == Some(component.as_bytes())
+                    }
                     Self::Exfat(fs) => fs.name_eq(&entry.name, component),
                     Self::Logical(_) | Self::Snapshot(_) => {
                         entry.raw_name.as_deref() == Some(component.as_bytes())
