@@ -314,14 +314,14 @@ impl<'a> Fat<'a> {
     }
     pub(super) fn lookup(&mut self, id: u64, name: &str) -> Result<Option<u64>> {
         let key = name.to_ascii_lowercase();
-        if let Some((cached, names)) = &self.cached_directory {
-            if *cached == id {
-                return match names.get(&key) {
-                    Some(Some(found)) => Ok(Some(*found)),
-                    Some(None) => Err(corrupt("directory", id, "ambiguous filename")),
-                    None => Ok(None),
-                };
-            }
+        if let Some((cached, names)) = &self.cached_directory
+            && *cached == id
+        {
+            return match names.get(&key) {
+                Some(Some(found)) => Ok(Some(*found)),
+                Some(None) => Err(corrupt("directory", id, "ambiguous filename")),
+                None => Ok(None),
+            };
         }
         let entries = self.read_dir(id)?;
         let accounted = entries
