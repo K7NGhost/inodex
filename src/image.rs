@@ -3,7 +3,7 @@
 use crate::{
     Error, Result,
     ewf::EwfImage,
-    wire::{checked_region, corrupt},
+    wire::{checked_region, corrupt, u32le, u64le},
 };
 use std::{
     fs::File,
@@ -117,7 +117,9 @@ pub struct RawImage {
 }
 impl RawImage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::with_sector_size(path, 512)
+        let mut raw = Self::with_sector_size(path, 512)?;
+        raw.sector_size = probe_gpt_sector_size(&mut raw)?;
+        Ok(raw)
     }
     pub fn with_sector_size(path: impl AsRef<Path>, sector_size: u32) -> Result<Self> {
         if !sector_size.is_power_of_two() || !(512..=65536).contains(&sector_size) {
@@ -131,6 +133,50 @@ impl RawImage {
             sector_size,
         })
     }
+}
+
+// Raw captures have no container geometry. Prefer CRC-verified GPT headers,
+// then structurally plausible headers for forensic recovery with warnings.
+// Explicit with_sector_size/open_segments callers retain their chosen geometry.
+pub(super) fn probe_gpt_sector_size(image: &mut dyn DiskImage) -> Result<u32> {
+    let mut fallback = None;
+    for sector in [512u32, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
+        let total = image.len() / u64::from(sector);
+        if total < 3 {
+            continue;
+        }
+        for lba in [1, total - 1] {
+            let offset = lba * u64::from(sector);
+            let mut header = read_vec(image, offset, 92)?;
+            if &header[..8] != b"EFI PART"
+                || u32le(&header, 8)? != 0x10000
+                || u64le(&header, 24)? != lba
+            {
+                continue;
+            }
+            let size = u32le(&header, 12)? as usize;
+            let entries = u32le(&header, 80)?;
+            let entry_size = u32le(&header, 84)?;
+            if !(92..=sector as usize).contains(&size)
+                || entries == 0
+                || entries > 16384
+                || !(128..=4096).contains(&entry_size)
+                || !entry_size.is_power_of_two()
+            {
+                continue;
+            }
+            if size > 92 {
+                header = read_vec(image, offset, size)?;
+            }
+            let stored = u32le(&header, 16)?;
+            header[16..20].fill(0);
+            if crc32fast::hash(&header) == stored {
+                return Ok(sector);
+            }
+            fallback.get_or_insert(sector);
+        }
+    }
+    Ok(fallback.unwrap_or(512))
 }
 impl DiskImage for RawImage {
     fn len(&self) -> u64 {
@@ -243,7 +289,10 @@ impl Image {
         } else {
             if (ext.len() >= 3 && ext.bytes().all(|b| b.is_ascii_digit())) || ext == "aa" {
                 let paths = split_raw::discover(path, &limits)?;
-                return SplitRawImage::with_limits(paths, 512, limits).map(Self::SplitRaw);
+                let mut split = SplitRawImage::with_limits(paths, 512, limits)?;
+                let sector = probe_gpt_sector_size(&mut split)?;
+                split.set_sector_size(sector)?;
+                return Ok(Self::SplitRaw(split));
             }
             Ok(Self::Raw(raw))
         }

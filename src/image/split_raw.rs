@@ -20,7 +20,9 @@ pub struct SplitRawImage {
 }
 impl SplitRawImage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_segments(discover(path.as_ref(), &Limits::default())?, 512)
+        let mut image = Self::open_segments(discover(path.as_ref(), &Limits::default())?, 512)?;
+        image.sector = super::probe_gpt_sector_size(&mut image)?;
+        Ok(image)
     }
     pub fn open_segments(
         paths: impl IntoIterator<Item = PathBuf>,

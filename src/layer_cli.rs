@@ -201,10 +201,13 @@ pub fn run(command: &str, args: &[OsString]) -> Result<()> {
         if options.partition.is_some() || options.offset.is_some() || options.length.is_some() {
             return Err("partition discovery operates on the whole image".into());
         }
-        let table = PartitionTable::read(&mut image)?;
+        let table = PartitionTable::read_forensic(&mut image)?;
         if options.json {
             println!("{}", serde_json::to_string_pretty(&table)?);
         } else if let Some(table) = table {
+            for warning in &table.warnings {
+                eprintln!("Warning: {warning}");
+            }
             println!(
                 "{:?} partition table ({} bytes per sector)",
                 table.scheme, table.sector_size
@@ -232,7 +235,11 @@ pub fn run(command: &str, args: &[OsString]) -> Result<()> {
         return Ok(());
     }
     let mut volume = if let Some(index) = options.partition {
-        let table = PartitionTable::read(&mut image)?.ok_or("no partition table detected")?;
+        let table =
+            PartitionTable::read_forensic(&mut image)?.ok_or("no partition table detected")?;
+        for warning in &table.warnings {
+            eprintln!("Warning: {warning}");
+        }
         table.get(index)?.volume(&mut image)?
     } else {
         let offset = options.offset.unwrap_or(0);

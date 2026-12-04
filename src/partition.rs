@@ -64,12 +64,24 @@ pub struct PartitionTable {
     pub sector_size: u32,
     pub disk_guid: Option<[u8; 16]>,
     pub partitions: Vec<Partition>,
+    /// Recovery and integrity notices; empty for a strictly validated table.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl PartitionTable {
     /// No signature/table returns None, allowing whole-volume filesystem images.
     /// Recognized but corrupt partition tables return an error, never a fallback.
     pub fn read(image: &mut dyn DiskImage) -> Result<Option<Self>> {
+        Self::read_mode(image, false)
+    }
+    /// Recover readable evidence from imperfect GPT media without modifying it.
+    /// Bounds, resource limits and overlapping partition checks remain enforced.
+    /// Integrity failures and any omitted truncated partitions are reported in `warnings`.
+    pub fn read_forensic(image: &mut dyn DiskImage) -> Result<Option<Self>> {
+        Self::read_mode(image, true)
+    }
+    fn read_mode(image: &mut dyn DiskImage, forensic: bool) -> Result<Option<Self>> {
         let sector_size = image.sector_size();
         if !sector_size.is_power_of_two() || !(512..=65536).contains(&sector_size) {
             return Err(corrupt("partition", 0, "invalid logical sector size"));
@@ -83,23 +95,43 @@ impl PartitionTable {
         } else {
             false
         };
+        let backup_offset =
+            (image.len() / u64::from(sector_size)).saturating_sub(1) * u64::from(sector_size);
+        let backup_signature = forensic
+            && image.len() >= u64::from(sector_size) * 3
+            && read_vec(image, backup_offset, 8)? == b"EFI PART";
         if gpt_signature
+            || backup_signature
             || (mbr[510..] == [0x55, 0xaa] && (0..4).any(|i| mbr[450 + 16 * i] == 0xee))
         {
-            if mbr[510..] != [0x55, 0xaa] {
-                return Err(corrupt("GPT", 0, "missing protective MBR signature"));
+            let protective_check = (|| {
+                if mbr[510..] != [0x55, 0xaa] {
+                    return Err(corrupt("GPT", 0, "missing protective MBR signature"));
+                }
+                let protective: Vec<_> = (0..4).filter(|&i| mbr[450 + i * 16] != 0).collect();
+                if protective.len() != 1 || mbr[450 + protective[0] * 16] != 0xee {
+                    return Err(Error::Unsupported("hybrid GPT/MBR partition tables".into()));
+                }
+                let entry = mbr_entry(&mbr, protective[0])?;
+                let expected = (image.len() / u64::from(sector_size))
+                    .saturating_sub(1)
+                    .min(u64::from(u32::MAX));
+                if entry.start != 1 || entry.count != expected {
+                    return Err(corrupt("GPT", 446, "invalid protective MBR coverage"));
+                }
+                Ok(())
+            })();
+            if forensic {
+                let mut table = read_gpt_forensic(image)?;
+                if let Err(error) = protective_check {
+                    table.warnings.insert(
+                        0,
+                        format!("Protective MBR is inconsistent; GPT used: {error}"),
+                    );
+                }
+                return Ok(Some(table));
             }
-            let protective: Vec<_> = (0..4).filter(|&i| mbr[450 + i * 16] != 0).collect();
-            if protective.len() != 1 || mbr[450 + protective[0] * 16] != 0xee {
-                return Err(Error::Unsupported("hybrid GPT/MBR partition tables".into()));
-            }
-            let entry = mbr_entry(&mbr, protective[0])?;
-            let expected = (image.len() / u64::from(sector_size))
-                .saturating_sub(1)
-                .min(u64::from(u32::MAX));
-            if entry.start != 1 || entry.count != expected {
-                return Err(corrupt("GPT", 446, "invalid protective MBR coverage"));
-            }
+            protective_check?;
             return read_gpt(image).map(Some);
         }
         if mbr[510..] != [0x55, 0xaa] {
@@ -302,6 +334,7 @@ fn read_mbr(image: &mut dyn DiskImage, mbr: &[u8]) -> Result<PartitionTable> {
         sector_size: image.sector_size(),
         disk_guid: None,
         partitions,
+        warnings: Vec::new(),
     })
 }
 
@@ -314,6 +347,18 @@ struct Gpt {
     count: u32,
     entry_size: u32,
     entries: Vec<u8>,
+    warnings: Vec<String>,
+    checksums_valid: bool,
+}
+impl Gpt {
+    fn same_layout(&self, other: &Self) -> bool {
+        self.first == other.first
+            && self.last == other.last
+            && self.guid == other.guid
+            && self.count == other.count
+            && self.entry_size == other.entry_size
+            && self.entries == other.entries
+    }
 }
 fn crc(data: &[u8], stored: u32, offset: u64, context: &'static str) -> Result<()> {
     let calculated = crc32fast::hash(data);
@@ -327,10 +372,15 @@ fn crc(data: &[u8], stored: u32, offset: u64, context: &'static str) -> Result<(
     }
     Ok(())
 }
-fn gpt_header(image: &mut dyn DiskImage, lba: u64, backup: bool) -> Result<Gpt> {
+fn gpt_header(image: &mut dyn DiskImage, lba: u64, backup: bool, forensic: bool) -> Result<Gpt> {
     let sector = u64::from(image.sector_size());
     let total = image.len() / sector;
-    let mut header = read_vec(image, lba * sector, sector as usize)?;
+    let offset = lba
+        .checked_mul(sector)
+        .ok_or_else(|| corrupt("GPT", lba, "header offset overflow"))?;
+    let mut header = read_vec(image, offset, sector as usize)?;
+    let mut warnings = Vec::new();
+    let mut checksums_valid = true;
     if &header[..8] != b"EFI PART" {
         return Err(corrupt("GPT", lba * sector, "missing GPT signature"));
     }
@@ -347,19 +397,44 @@ fn gpt_header(image: &mut dyn DiskImage, lba: u64, backup: bool) -> Result<Gpt> 
     }
     let stored = u32le(&header, 16)?;
     header[16..20].fill(0);
-    crc(&header[..size], stored, lba * sector, "GPT header CRC32")?;
+    if let Err(error) = crc(&header[..size], stored, lba * sector, "GPT header CRC32") {
+        if !forensic {
+            return Err(error);
+        }
+        warnings.push(error.to_string());
+        checksums_valid = false;
+    }
     let alternate = u64le(&header, 32)?;
-    if u64le(&header, 24)? != lba || alternate != if backup { 1 } else { total - 1 } {
+    if u64le(&header, 24)? != lba || (backup && alternate != 1) || (!backup && alternate < 2) {
         return Err(corrupt(
             "GPT",
             lba * sector,
             "invalid primary/backup header locations",
         ));
     }
+    if !backup && alternate != total - 1 {
+        if !forensic {
+            return Err(corrupt(
+                "GPT",
+                lba * sector,
+                "invalid primary/backup header locations",
+            ));
+        }
+        warnings.push(format!(
+            "GPT backup is at LBA {alternate}, not the captured image's last LBA {}",
+            total - 1
+        ));
+    }
     let first = u64le(&header, 40)?;
     let last = u64le(&header, 48)?;
-    if first < 2 || first > last || last >= total - 1 {
+    if first < 2 || first > last || (!forensic && last >= total - 1) {
         return Err(corrupt("GPT", lba * sector, "invalid usable LBA range"));
+    }
+    if forensic && last >= total - 1 {
+        warnings.push(
+            "GPT usable range extends beyond the capture; unavailable partitions will be omitted"
+                .into(),
+        );
     }
     let array_lba = u64le(&header, 72)?;
     let count = u32le(&header, 80)?;
@@ -391,15 +466,24 @@ fn gpt_header(image: &mut dyn DiskImage, lba: u64, backup: bool) -> Result<Gpt> 
         ));
     }
     let entries = read_vec(image, array_offset, array_size as usize)?;
-    crc(
+    if let Err(error) = crc(
         &entries,
         u32le(&header, 88)?,
         array_offset,
         "GPT entry array CRC32",
-    )?;
+    ) {
+        if !forensic {
+            return Err(error);
+        }
+        warnings.push(error.to_string());
+        checksums_valid = false;
+    }
     let guid = bytes(&header, 56, 16)?.try_into().unwrap();
     if guid == [0; 16] {
-        return Err(corrupt("GPT", lba * sector, "zero disk GUID"));
+        if !forensic {
+            return Err(corrupt("GPT", lba * sector, "zero disk GUID"));
+        }
+        warnings.push("GPT disk GUID is zero".into());
     }
     Ok(Gpt {
         alternate,
@@ -409,15 +493,82 @@ fn gpt_header(image: &mut dyn DiskImage, lba: u64, backup: bool) -> Result<Gpt> 
         count,
         entry_size,
         entries,
+        warnings,
+        checksums_valid,
     })
 }
 fn read_gpt(image: &mut dyn DiskImage) -> Result<PartitionTable> {
-    let primary = gpt_header(image, 1, false)?;
-    let mut backup = gpt_header(image, primary.alternate, true)?;
+    let primary = gpt_header(image, 1, false, false)?;
+    let mut backup = gpt_header(image, primary.alternate, true, false)?;
     backup.alternate = primary.alternate;
     if primary != backup {
         return Err(corrupt("GPT", 0, "primary and backup GPT disagree"));
     }
+    table_from_gpt(image, primary, false)
+}
+fn read_gpt_forensic(image: &mut dyn DiskImage) -> Result<PartitionTable> {
+    let primary = gpt_header(image, 1, false, true);
+    let last = (image.len() / u64::from(image.sector_size()))
+        .checked_sub(1)
+        .ok_or_else(|| corrupt("GPT", 0, "capture is shorter than one logical sector"))?;
+    let backup_lba = primary
+        .as_ref()
+        .ok()
+        .map(|p| p.alternate)
+        .filter(|&lba| lba <= last)
+        .unwrap_or(last);
+    let mut backup = gpt_header(image, backup_lba, true, true);
+    if backup.is_err() && backup_lba != last {
+        backup = gpt_header(image, last, true, true);
+    }
+    let (mut chosen, notice) = match (primary, backup) {
+        (Ok(p), Ok(b)) if !p.checksums_valid && b.checksums_valid => (
+            b,
+            Some(
+                "Primary GPT failed checksum validation; using the verified backup GPT".to_owned(),
+            ),
+        ),
+        (Ok(p), Ok(b)) => {
+            let notice = if !p.checksums_valid {
+                Some("Neither GPT copy passed checksum validation; using the bounded primary GPT table".to_owned())
+            } else if !b.checksums_valid {
+                Some(format!(
+                    "Backup GPT failed checksum validation; using the verified primary GPT: {}",
+                    b.warnings.join("; ")
+                ))
+            } else {
+                (!p.same_layout(&b))
+                    .then(|| "Primary and backup GPT disagree; using the primary GPT".to_owned())
+            };
+            (p, notice)
+        }
+        (Ok(p), Err(error)) => (
+            p,
+            Some(format!(
+                "Backup GPT unavailable or invalid; using primary GPT: {error}"
+            )),
+        ),
+        (Err(error), Ok(b)) => (
+            b,
+            Some(format!(
+                "Primary GPT unavailable or invalid; using backup GPT: {error}"
+            )),
+        ),
+        (Err(primary), Err(backup)) => {
+            return Err(corrupt(
+                "GPT",
+                0,
+                format!("Neither GPT copy is readable; primary: {primary}; backup: {backup}"),
+            ));
+        }
+    };
+    if let Some(notice) = notice {
+        chosen.warnings.push(notice);
+    }
+    table_from_gpt(image, chosen, true)
+}
+fn table_from_gpt(image: &dyn DiskImage, primary: Gpt, forensic: bool) -> Result<PartitionTable> {
+    let mut warnings = primary.warnings;
     let mut partitions = Vec::new();
     let mut identifiers = HashSet::new();
     for (slot, entry) in primary
@@ -431,10 +582,13 @@ fn read_gpt(image: &mut dyn DiskImage) -> Result<PartitionTable> {
         }
         let unique: [u8; 16] = entry[16..32].try_into().unwrap();
         if unique == [0; 16] || !identifiers.insert(unique) {
-            return Err(corrupt(
-                "GPT",
-                slot as u64,
-                "zero or duplicate partition GUID",
+            let error = corrupt("GPT", slot as u64, "zero or duplicate partition GUID");
+            if !forensic {
+                return Err(error);
+            }
+            warnings.push(format!(
+                "Partition {}: {error}; identified by partition number and range",
+                slot + 1
             ));
         }
         let start = u64le(entry, 32)?;
@@ -442,13 +596,41 @@ fn read_gpt(image: &mut dyn DiskImage) -> Result<PartitionTable> {
         if start < primary.first || end > primary.last || start > end {
             return Err(corrupt("GPT", start, "partition outside usable LBA range"));
         }
+        if end >= image.len() / u64::from(image.sector_size()) {
+            if !forensic {
+                return Err(corrupt("GPT", start, "partition outside captured image"));
+            }
+            warnings.push(format!(
+                "Partition {} extends beyond the captured image and was omitted",
+                slot + 1
+            ));
+            continue;
+        }
         let name_end = entry[56..128]
             .as_chunks::<2>()
             .0
             .iter()
             .position(|x| *x == [0, 0])
             .unwrap_or(36);
-        let name = utf16(&entry[56..56 + name_end * 2])?;
+        let raw_name = &entry[56..56 + name_end * 2];
+        let name = match utf16(raw_name) {
+            Ok(name) => name,
+            Err(error) if forensic => {
+                warnings.push(format!(
+                    "Partition {} has an invalid UTF-16 name: {error}",
+                    slot + 1
+                ));
+                String::from_utf16_lossy(
+                    &raw_name
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| u16::from_le_bytes(*b))
+                        .collect::<Vec<_>>(),
+                )
+            }
+            Err(error) => return Err(error),
+        };
         partitions.push(Partition {
             index: slot as u32 + 1,
             start_lba: start,
@@ -474,6 +656,7 @@ fn read_gpt(image: &mut dyn DiskImage) -> Result<PartitionTable> {
         sector_size: image.sector_size(),
         disk_guid: Some(primary.guid),
         partitions,
+        warnings,
     })
 }
 

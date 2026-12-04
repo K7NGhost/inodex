@@ -61,8 +61,19 @@ recognized corrupt table returns an error; do not silently treat that error
 as a whole-volume filesystem. Extended partition containers cannot be opened
 as filesystems: select one of their logical partitions instead.
 For a known byte range, use `image::Volume::new(&mut image, offset, length)`.
-Raw images default to 512-byte sectors; `Image::set_sector_size` or
+Raw and automatically discovered split images infer their logical sector size
+from GPT headers, preferring a CRC-verified header, and otherwise default to
+512-byte sectors. `Image::set_sector_size` or
 `RawImage::with_sector_size` allows an explicit raw-image sector size.
+
+For evidence recovery, use `PartitionTable::read_forensic` and retain the
+returned table's `warnings`. It can use a surviving GPT copy, tolerate a
+nonstandard protective MBR and damaged checksums or identity metadata, and
+omit partitions extending beyond a partial capture. It never writes to the
+source. Bounds, resource limits, and checks for overlapping readable partitions
+remain enforced. The CLI uses this mode and reports notices on stderr (or in
+the `warnings` field of partition JSON). `PartitionTable::read` remains the
+strict validation API.
 
 ## Ownership and concurrency
 

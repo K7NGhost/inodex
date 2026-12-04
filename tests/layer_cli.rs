@@ -30,6 +30,36 @@ fn json(args: &[&Path]) -> Value {
 }
 
 #[test]
+fn recovery_cli_reports_notices_and_can_read_a_gpt_with_no_backup() {
+    let mut data = raw("ntfs-gpt.raw");
+    let last = data.len() - 512;
+    data[last..].fill(0);
+    let temp = tempfile::tempdir().unwrap();
+    let image = temp.path().join("recovered.bin");
+    fs::write(&image, data).unwrap();
+    let table = json(&[Path::new("partitions"), &image, Path::new("--json")]);
+    assert!(!table["warnings"].as_array().unwrap().is_empty());
+    let listing = run(&[
+        Path::new("ls"),
+        &image,
+        Path::new("/"),
+        Path::new("--partition"),
+        Path::new("3"),
+    ]);
+    assert!(
+        listing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listing.stderr)
+    );
+    assert!(String::from_utf8_lossy(&listing.stderr).contains("Backup GPT"));
+    assert!(
+        String::from_utf8_lossy(&listing.stdout)
+            .to_ascii_lowercase()
+            .contains("a_directory")
+    );
+}
+
+#[test]
 fn discover_list_and_stat_ntfs_inside_a_partitioned_e01() {
     let image = fixture("ntfs-gpt.E01");
     let table = json(&[Path::new("partitions"), &image, Path::new("--json")]);
