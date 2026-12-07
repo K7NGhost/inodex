@@ -75,6 +75,44 @@ remain enforced. The CLI uses this mode and reports notices on stderr (or in
 the `warnings` field of partition JSON). `PartitionTable::read` remains the
 strict validation API.
 
+## Forensic directory recovery
+
+`FileSystem::read_dir` remains strict. For damaged NTFS directory indexes, use
+`read_dir_forensic` and retain its `source` and `warnings` alongside the entries:
+
+```no_run
+use inodex::{filesystem::{FileSystem, DirectoryEntrySource}, image::Image};
+let mut image = Image::open("volume.E01")?;
+let mut fs = FileSystem::open(&mut image)?;
+let root = fs.info().root_id;
+let listing = fs.read_dir_forensic(root)?;
+for warning in &listing.warnings { eprintln!("{warning}"); }
+if listing.source == DirectoryEntrySource::NtfsMftFilenames {
+    // Keep this provenance in your case manifest or report.
+}
+for entry in listing.entries { println!("{}: {}", entry.id, entry.name); }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The forensic API first attempts the normal directory reader. On NTFS directory
+corruption, it can reconstruct names from allocated, validated MFT base records
+whose `$FILE_NAME` parent ID and sequence match the allocated parent directory.
+It excludes deleted entries, stale parent references and attribute-extension
+records. These are recovered filename references; membership in the damaged
+directory index has not been verified. This does not repair the image or
+recover deleted file contents. Other filesystems keep their normal behavior.
+
+The MFT name index is bounded by the reader's metadata and directory-entry
+limits, cached per filesystem handle and only retained after a complete scan.
+`read_dir_forensic_with_progress(id, &mut callback)` supplies `(scanned, total)`
+MFT-record checkpoints, plus an initial `(0, 0)` checkpoint. A callback can abort
+by returning an error, for example `Error::Io(std::io::ErrorKind::Interrupted.into())`.
+A failed or cancelled scan does not populate the cache. Container checksum,
+missing-segment, I/O and resource-limit errors remain errors; an unreadable
+parent MFT record is not accepted as a valid directory. Isolated invalid child
+records are omitted with a warning. The caller still owns recursion, scheduling
+and any decisions about how to present incomplete or recovered results.
+
 ## Ownership and concurrency
 
 A `Volume` mutably borrows its image. A disk-backed `FileSystem` mutably borrows
