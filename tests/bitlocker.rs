@@ -31,7 +31,12 @@ fn public_windows_bitlocker_to_go_password_unlock_and_file_extraction() {
         selection["selected_sha256"].as_str().unwrap()
     );
     let mut image = Memory::new(raw);
-    let mut volume = BitLocker::open(&mut image, Credential::Password("bde-TEST")).unwrap();
+    let fvek = BitLocker::open(&mut image, Credential::Password("bde-TEST"))
+        .unwrap()
+        .fvek()
+        .to_vec();
+    let mut volume = BitLocker::open(&mut image, Credential::Fvek(&fvek)).unwrap();
+    assert_eq!(volume.fvek(), fvek);
     assert_eq!(volume.info().method, 0x8000);
     let mut boot = [0; 512];
     volume.read_exact_at(0, &mut boot).unwrap();

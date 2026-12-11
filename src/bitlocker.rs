@@ -548,6 +548,7 @@ pub struct BitLocker<'a> {
     image: &'a mut dyn DiskImage,
     info: Info,
     cipher: Cipher,
+    fvek: Zeroizing<Vec<u8>>,
     size: u64,
     cache: Option<(u64, Zeroizing<Vec<u8>>)>,
     metadata_size: u64,
@@ -704,6 +705,7 @@ impl<'a> BitLocker<'a> {
                 metadata_version: 2,
             },
             cipher,
+            fvek: key,
             size,
             cache: None,
             metadata_size: 65536,
@@ -723,6 +725,12 @@ impl<'a> BitLocker<'a> {
     }
     pub fn info(&self) -> &Info {
         &self.info
+    }
+    /// The unlocked full-volume encryption key. Callers that persist it can reopen the
+    /// volume later with [`Credential::Fvek`], skipping password stretching. Treat it as
+    /// secret: it decrypts the whole volume.
+    pub fn fvek(&self) -> &[u8] {
+        &self.fvek
     }
 }
 impl DiskImage for BitLocker<'_> {
