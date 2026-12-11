@@ -5,7 +5,7 @@ use crate::{
     image::{DiskImage, read_vec},
     wire::*,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 #[derive(Clone, Copy)]
 struct Endian(bool);
 impl Endian {
@@ -124,16 +124,66 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
         needs_journal_recovery: sb[209] == 0,
     };
     let mut fs = IndexedFs::new(image, info, limits);
-    let mut queue = VecDeque::from([(2, 0usize)]);
-    let mut seen = HashSet::new();
-    let mut edges = vec![];
-    while let Some((id, depth)) = queue.pop_front() {
-        if !seen.insert(id) {
-            continue;
+    let loader = DirectoryLoader {
+        sb,
+        e,
+        v2,
+        block,
+        frag,
+        ipg,
+        fpg,
+        groups,
+        ino_size,
+        fragments,
+        total,
+        solaris,
+    };
+    loader.inode(&mut fs, 2, None)?;
+    fs.validate()?;
+    fs.loader = Some(Box::new(loader));
+    Ok(fs)
+}
+struct DirectoryLoader {
+    sb: Vec<u8>,
+    e: Endian,
+    v2: bool,
+    block: u64,
+    frag: u64,
+    ipg: u64,
+    fpg: u64,
+    groups: u64,
+    ino_size: u64,
+    fragments: u64,
+    total: u64,
+    solaris: bool,
+}
+impl DirectoryLoader {
+    fn inode(
+        &self,
+        fs: &mut IndexedFs<'_>,
+        id: u64,
+        window: Option<(u64, usize)>,
+    ) -> Result<Option<Data>> {
+        if window.is_none() && fs.nodes.contains_key(&id) {
+            return Ok(None);
         }
-        if depth > fs.limits.max_tree_depth {
-            return Err(Error::ResourceLimit("UFS directory depth"));
-        }
+        let Self {
+            sb,
+            e,
+            v2,
+            block,
+            frag,
+            ipg,
+            fpg,
+            groups,
+            ino_size,
+            fragments,
+            total,
+            solaris,
+        } = self;
+        let (e, v2, block, frag, ipg, fpg, groups, ino_size, fragments, total, solaris) = (
+            *e, *v2, *block, *frag, *ipg, *fpg, *groups, *ino_size, *fragments, *total, *solaris,
+        );
         if id
             >= groups
                 .checked_mul(ipg)
@@ -145,7 +195,7 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
         let delta = if v2 {
             0
         } else {
-            u64::from(e.u32(&sb, 24)?) * (cg & !u64::from(e.u32(&sb, 28)?))
+            u64::from(e.u32(sb, 24)?) * (cg & !u64::from(e.u32(sb, 28)?))
         };
         let base = (cg * fpg)
             .checked_add(delta)
@@ -154,7 +204,7 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
             return Err(bad("UFS group outside volume"));
         }
         let descriptor = base
-            .checked_add(u64::from(e.u32(&sb, 12)?))
+            .checked_add(u64::from(e.u32(sb, 12)?))
             .and_then(|v| v.checked_mul(frag))
             .ok_or_else(|| bad("UFS group address overflow"))?;
         checked_region(descriptor, 100, total, "UFS cylinder group")?;
@@ -163,7 +213,7 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
             return Err(bad("UFS cylinder group"));
         }
         let bitmap = u64::from(e.u32(&group, 92)?);
-        let cgsize = u64::from(e.u32(&sb, 160)?);
+        let cgsize = u64::from(e.u32(sb, 160)?);
         checked_region(descriptor, cgsize, total, "UFS cylinder group")?;
         checked_region(bitmap, ipg.div_ceil(8), cgsize, "UFS inode bitmap")?;
         let bit = id % ipg;
@@ -173,7 +223,7 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
             return Err(bad("UFS directory references unallocated inode"));
         }
         let address = base
-            .checked_add(u64::from(e.u32(&sb, 16)?))
+            .checked_add(u64::from(e.u32(sb, 16)?))
             .and_then(|v| v.checked_mul(frag))
             .and_then(|v| v.checked_add((id % ipg) * ino_size))
             .ok_or_else(|| bad("UFS inode address overflow"))?;
@@ -246,9 +296,14 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
         } else if matches!(
             meta.kind,
             FileKind::File | FileKind::Directory | FileKind::Symlink
-        ) {
-            if blocks > fs.limits.max_chain_length as u64
-                || blocks > fs.limits.max_metadata_bytes as u64 / 32
+        ) && (window.is_some() || meta.kind == FileKind::Directory)
+        {
+            let first = window.map_or(0, |(offset, _)| offset / block);
+            let last = window.map_or(blocks, |(offset, count)| {
+                (offset + count as u64).div_ceil(block).min(blocks)
+            });
+            if last.saturating_sub(first) > fs.limits.max_chain_length as u64
+                || last.saturating_sub(first) > fs.limits.max_metadata_bytes as u64 / 32
             {
                 return Err(Error::ResourceLimit("UFS file blocks"));
             }
@@ -259,7 +314,7 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
                     Ok(u64::from(e.u32(d, at)?))
                 }
             };
-            for logical in 0..blocks {
+            for logical in first..last {
                 let mut b;
                 if logical < 12 {
                     b = ptr(&inode, start + logical as usize * pointer_size)?;
@@ -312,7 +367,63 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
                 });
             }
         }
-        if meta.kind == FileKind::Directory {
+
+        if window.is_some() {
+            return Ok(Some(data));
+        }
+        if meta.kind == FileKind::File && data.runs.is_empty() && data.inline.is_none() {
+            data.unsupported = Some("UFS file blocks are read on demand".into());
+        }
+        fs.insert(node(meta, data))?;
+        Ok(None)
+    }
+}
+impl Loader for DirectoryLoader {
+    fn read_file(
+        &mut self,
+        fs: &mut IndexedFs<'_>,
+        id: u64,
+        stream: Option<&str>,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Option<Result<usize>> {
+        Some((|| {
+            if stream.is_some_and(|name| !name.is_empty()) {
+                return Err(Error::NotFound("UFS file stream".into()));
+            }
+            let metadata = fs.metadata(id)?;
+            if !matches!(metadata.kind, FileKind::File | FileKind::Symlink) {
+                return Err(Error::Unsupported("directory/special file data".into()));
+            }
+            let amount = metadata
+                .size
+                .saturating_sub(offset)
+                .min(buffer.len() as u64) as usize;
+            if amount == 0 {
+                return Ok(0);
+            }
+            let data = self
+                .inode(fs, id, Some((offset, amount)))?
+                .ok_or_else(|| bad("UFS data window"))?;
+            read_data(fs.image, &data, offset, &mut buffer[..amount])?;
+            Ok(amount)
+        })())
+    }
+
+    fn load(&mut self, fs: &mut IndexedFs<'_>, id: u64, directory: bool) -> Result<()> {
+        self.inode(fs, id, None)?;
+        if !directory {
+            return Ok(());
+        }
+        let n = &fs.nodes[&id];
+        if n.meta.kind != FileKind::Directory {
+            return Err(Error::NotDirectory(id.to_string()));
+        }
+        let data = n.data[""].clone();
+        let size = data.size;
+        let (e, solaris) = (self.e, self.solaris);
+        let mut edges = vec![];
+        {
             if size > fs.limits.max_directory_bytes || size > usize::MAX as u64 {
                 return Err(Error::ResourceLimit("UFS directory bytes"));
             }
@@ -338,8 +449,8 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
                     let raw = bytes(&d, at + 8, len)?.to_vec();
                     if raw != b"." && raw != b".." {
                         let name = String::from_utf8_lossy(&raw).into_owned();
+                        self.inode(fs, child, None)?;
                         edges.push((id, child, name, raw));
-                        queue.push_back((child, depth + 1));
                         if edges.len() > fs.limits.max_directory_entries {
                             return Err(Error::ResourceLimit("UFS directory entries"));
                         }
@@ -348,11 +459,11 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
                 at += reclen;
             }
         }
-        fs.insert(node(meta, data))?;
+
+        for (p, child, name, raw) in edges {
+            fs.link(p, child, name, Some(raw))?;
+        }
+        fs.validate()?;
+        Ok(())
     }
-    for (p, id, name, raw) in edges {
-        fs.link(p, id, name, Some(raw))?;
-    }
-    fs.validate()?;
-    Ok(fs)
 }

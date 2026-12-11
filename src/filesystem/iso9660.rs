@@ -5,7 +5,7 @@ use crate::{
     image::{DiskImage, read_vec},
     wire::*,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 fn both32(d: &[u8], o: usize) -> Result<u32> {
     let n = u32le(d, o)?;
     if n != u32be(d, o + 4)? {
@@ -250,21 +250,38 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
             ..Data::default()
         },
     ))?;
-    let mut queue = VecDeque::from([(0, 0)]);
-    let mut seen = HashSet::new();
-    let mut visited_extents = HashSet::new();
-    while let Some((id, depth)) = queue.pop_front() {
-        if !seen.insert(id) {
-            continue;
+    fs.validate()?;
+    fs.loader = Some(Box::new(DirectoryLoader {
+        block,
+        total,
+        is_joliet,
+        visited_extents: HashSet::new(),
+    }));
+    Ok(fs)
+}
+struct DirectoryLoader {
+    block: u64,
+    total: u64,
+    is_joliet: bool,
+    visited_extents: HashSet<Option<u64>>,
+}
+impl Loader for DirectoryLoader {
+    fn load(&mut self, fs: &mut IndexedFs<'_>, id: u64, directory: bool) -> Result<()> {
+        if !directory || !fs.nodes.contains_key(&id) {
+            return Err(Error::NotFound(format!(
+                "ISO9660 file id {id}; resolve its path first"
+            )));
         }
-        if depth > fs.limits.max_tree_depth {
-            return Err(Error::ResourceLimit("ISO9660 directory depth"));
+        if fs.nodes[&id].meta.kind != FileKind::Directory {
+            return Err(Error::NotDirectory(id.to_string()));
         }
+        let (block, total, is_joliet) = (self.block, self.total, self.is_joliet);
         let stream = fs.nodes[&id].data[""].clone();
         if stream.size > fs.limits.max_directory_bytes || stream.size > usize::MAX as u64 {
             return Err(Error::ResourceLimit("ISO9660 directory bytes"));
         }
-        if !visited_extents.insert(stream.runs[0].physical) {
+        let extent = stream.runs[0].physical;
+        if self.visited_extents.contains(&extent) {
             return Err(bad("ISO9660 directory cycle"));
         }
         let mut data = vec![0; stream.size as usize];
@@ -385,7 +402,7 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
                     fs.link(id, entry_id, name, None)?;
                 }
                 if directory {
-                    queue.push_back((entry_id, depth + 1));
+                    // Child directories are loaded when requested.
                 }
             }
             at += len;
@@ -393,7 +410,9 @@ pub(super) fn open(image: &mut dyn DiskImage, limits: Limits) -> Result<IndexedF
         if pending.is_some() {
             return Err(bad("ISO9660 missing final extent"));
         }
+
+        fs.validate()?;
+        self.visited_extents.insert(extent);
+        Ok(())
     }
-    fs.validate()?;
-    Ok(fs)
 }

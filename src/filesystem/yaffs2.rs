@@ -87,6 +87,78 @@ pub fn open(image: &mut dyn DiskImage, limits: Limits, g: Geometry) -> Result<In
     if pages > limits.max_chain_length as u64 {
         return Err(Error::ResourceLimit("YAFFS2 pages"));
     }
+    let total = image.len();
+    let mut fs = IndexedFs::new(
+        image,
+        FsInfo {
+            filesystem: FsType::Yaffs2,
+            label: String::new(),
+            block_size: g.page_size,
+            total_bytes: total,
+            root_id: 1,
+            needs_journal_recovery: false,
+        },
+        limits,
+    );
+    fs.insert(node(metadata(1, 0x4000, 0), Data::default()))?;
+    fs.loader = Some(Box::new(Reconstruction {
+        geometry: g,
+        complete: false,
+    }));
+    Ok(fs)
+}
+struct Reconstruction {
+    geometry: Geometry,
+    complete: bool,
+}
+impl Loader for Reconstruction {
+    fn load(&mut self, fs: &mut IndexedFs<'_>, _id: u64, _directory: bool) -> Result<()> {
+        if self.complete {
+            return Ok(());
+        }
+        // NAND versions, shrink records and hard links require the complete tag
+        // scan. Defer it until an explicit enumeration, never the initial mount.
+        let rebuilt = reconstruct(fs.image, fs.limits.clone(), self.geometry)?;
+        let (nodes, info, budget, data_budget, dirty, validated_data, child_names) = (
+            rebuilt.nodes,
+            rebuilt.info,
+            rebuilt.budget,
+            rebuilt.data_budget,
+            rebuilt.dirty,
+            rebuilt.validated_data,
+            rebuilt.child_names,
+        );
+        fs.nodes = nodes;
+        fs.info = info;
+        fs.budget = budget;
+        fs.data_budget = data_budget;
+        fs.dirty = dirty;
+        fs.validated_data = validated_data;
+        fs.child_names = child_names;
+        self.complete = true;
+        Ok(())
+    }
+}
+fn reconstruct(image: &mut dyn DiskImage, limits: Limits, g: Geometry) -> Result<IndexedFs<'_>> {
+    if !g.page_size.is_power_of_two()
+        || !(512..=16384).contains(&g.page_size)
+        || g.spare_size < 16
+        || g.spare_size > 1024
+        || g.tags_offset
+            .checked_add(16)
+            .is_none_or(|n| n > g.spare_size)
+        || !g.pages_per_block.is_power_of_two()
+    {
+        return Err(bad("YAFFS2 geometry"));
+    }
+    let stride = u64::from(g.page_size) + u64::from(g.spare_size);
+    if !image.len().is_multiple_of(stride) {
+        return Err(bad("YAFFS2 truncated page/spare"));
+    }
+    let pages = image.len() / stride;
+    if pages > limits.max_chain_length as u64 {
+        return Err(Error::ResourceLimit("YAFFS2 pages"));
+    }
     let mut headers: BTreeMap<u64, Header> = BTreeMap::new();
     let mut chunks: BTreeMap<(u64, u32), ((u32, u64), u32)> = BTreeMap::new();
     let mut shrink = ShrinkMap::new();

@@ -1,5 +1,35 @@
-use super::{Metadata, Times};
+use super::{DirEntry, Metadata, Times};
 use serde::Serialize;
+
+/// Provenance of the names returned by a directory read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectoryEntrySource {
+    FilesystemDirectory,
+    /// Allocated $FILE_NAME records whose parent ID and sequence match the directory.
+    /// Their membership in the damaged $I30 index could not be verified.
+    NtfsMftFilenames,
+}
+
+/// A read-only directory listing with explicit recovery provenance.
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectoryRead {
+    pub entries: Vec<DirEntry>,
+    pub source: DirectoryEntrySource,
+    pub warnings: Vec<String>,
+}
+
+impl DirectoryRead {
+    pub(crate) fn native(mut entries: Vec<DirEntry>) -> Self {
+        entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        Self {
+            entries,
+            source: DirectoryEntrySource::FilesystemDirectory,
+            warnings: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FileName {
     pub name: String,

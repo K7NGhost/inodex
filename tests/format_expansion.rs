@@ -258,14 +258,24 @@ fn compressed_headers_resource_tables_and_decoded_size_limits() {
             if family == "apfs" {
                 apfs_crc(&mut d, header / 4096);
             }
-            assert!(FileSystem::open(&mut Memory::new(d)).is_err());
+            assert!({
+                let mut image = Memory::new(d);
+                FileSystem::open(&mut image)
+                    .and_then(|mut fs| fs.resolve("/passwords.txt"))
+                    .is_err()
+            });
         }
         let mut d = original.clone();
         d[header + 8..header + 16].copy_from_slice(&u64::MAX.to_le_bytes());
         if family == "apfs" {
             apfs_crc(&mut d, header / 4096);
         }
-        assert!(FileSystem::open(&mut Memory::new(d)).is_err());
+        assert!({
+            let mut image = Memory::new(d);
+            FileSystem::open(&mut image)
+                .and_then(|mut fs| fs.resolve("/passwords.txt"))
+                .is_err()
+        });
         let mut d = original;
         d[header + 4..header + 8].copy_from_slice(&13u32.to_le_bytes());
         if family == "apfs" {
@@ -307,6 +317,11 @@ fn compressed_headers_resource_tables_and_decoded_size_limits() {
     for (at, value) in [(resource + 260, u32::MAX), (resource + 264, 0)] {
         let mut d = original.clone();
         d[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        assert!(FileSystem::open(&mut Memory::new(d)).is_err());
+        assert!({
+            let mut image = Memory::new(d);
+            FileSystem::open(&mut image)
+                .and_then(|mut fs| fs.resolve("/passwords.txt"))
+                .is_err()
+        });
     }
 }

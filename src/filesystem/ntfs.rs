@@ -8,6 +8,7 @@ use crate::{
     wire::*,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
+mod directory;
 
 const REFERENCE_MASK: u64 = 0x0000_ffff_ffff_ffff;
 #[derive(Clone, Debug)]
@@ -64,6 +65,7 @@ pub struct Ntfs<'a> {
     mft: Stream,
     upcase: Vec<u16>,
     cached_stream: Option<(u64, String, Stream)>,
+    directory_recovery: Option<directory::DirectoryIndex>,
 }
 
 impl<'a> Ntfs<'a> {
@@ -129,6 +131,7 @@ impl<'a> Ntfs<'a> {
             mft,
             upcase: Vec::new(),
             cached_stream: None,
+            directory_recovery: None,
         };
         let attrs = fs.attributes(0)?;
         fs.mft = stream(&attrs, 0x80, "", cluster_size, false)?

@@ -16,6 +16,9 @@ mod exfat;
 mod ext;
 mod fat;
 pub mod forensics;
+pub use forensics::{DirectoryEntrySource, DirectoryRead};
+#[cfg(test)]
+mod demand_tests;
 mod hfs;
 mod indexed;
 mod iso9660;
@@ -338,6 +341,28 @@ impl<'a> FileSystem<'a> {
         }?;
         entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         Ok(entries)
+    }
+    /// List a directory, recovering allocated NTFS names from the MFT if its
+    /// normal directory read reports corruption. Keep the returned warnings.
+    /// Other filesystems retain their normal read behavior. `read_dir` remains strict.
+    pub fn read_dir_forensic(&mut self, id: u64) -> Result<DirectoryRead> {
+        self.read_dir_forensic_with_progress(id, &mut |_, _| Ok(()))
+    }
+
+    /// Like `read_dir_forensic`, with checkpoints for progress and cancellation.
+    /// The callback receives `(records_scanned, total_records)` during MFT recovery,
+    /// plus an initial `(0, 0)` checkpoint. Returning an error aborts the operation;
+    /// a cancelled or failed scan is never cached as a complete recovery index.
+    pub fn read_dir_forensic_with_progress(
+        &mut self,
+        id: u64,
+        progress: &mut dyn FnMut(u64, u64) -> Result<()>,
+    ) -> Result<DirectoryRead> {
+        if let Self::Ntfs(fs) = self {
+            return fs.read_dir_forensic_with_progress(id, progress);
+        }
+        progress(0, 0)?;
+        self.read_dir(id).map(DirectoryRead::native)
     }
     pub fn read_file(
         &mut self,

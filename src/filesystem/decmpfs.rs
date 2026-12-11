@@ -116,18 +116,18 @@ impl Compressed {
         Ok(count)
     }
 }
-pub(super) fn apply(fs: &mut IndexedFs<'_>) -> Result<()> {
-    let ids: Vec<_> = fs
-        .nodes
+pub(super) fn apply(fs: &mut IndexedFs<'_>, candidates: &[u64]) -> Result<()> {
+    let ids: Vec<_> = candidates
         .iter()
-        .filter(|(_, n)| {
+        .copied()
+        .filter(|id| {
+            let n = &fs.nodes[id];
             n.data.contains_key("com.apple.decmpfs")
                 && matches!(
                     n.data[""].unsupported.as_deref(),
                     Some("APFS compressed file" | "HFS compressed file")
                 )
         })
-        .map(|(&id, _)| id)
         .collect();
     for id in ids {
         let attr = fs.nodes[&id].data["com.apple.decmpfs"].clone();

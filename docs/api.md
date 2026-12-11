@@ -226,3 +226,30 @@ From the repository, run `cargo doc --locked --no-deps --open` and
 The published package contains the runtime Rust sources, this embedded guide,
 README, Cargo metadata and any root license files. Fixture-backed integration
 tests and development tools remain in the repository.
+
+
+## On-demand filesystem browsing
+
+Physical filesystem opens retain root metadata rather than building a complete
+file catalog. APFS and HFS+/HFSX query B-tree ranges for the requested records;
+ISO9660 and UFS load directories when requested. UFS file reads map only the
+requested byte window, including sparse files larger than the backing volume.
+YAFFS2 exposes its root before reconstructing NAND versions, shrink records and
+hard links; the first explicit enumeration still requires its tag scan.
+
+`IndexedFs::metadata` and `IndexedFs::read_dir` now require mutable access.
+`FileSystem` already used mutable access for these operations. Directory entry
+IDs remain stable, but HFS, ISO9660 and exFAT require resolving the original path
+after reopening to populate their session caches before using a child ID. Keep
+the original evidence path alongside IDs in persisted application metadata.
+
+Directory records are validated as they are loaded. An unopened damaged folder
+need not fail the initial mount. Failed batches roll back newly loaded records
+and links, return an error, and leave healthy cached siblings available. Explicit
+recursive scans must propagate these errors instead of claiming a full inventory.
+Repeated folder reads reuse the in-memory listing; metadata budgets remain
+bounded. Native NTFS forensic recovery from the published 0.1.5 API is retained.
+
+Opening still reads format metadata needed to locate the root, including APFS
+checkpoints/object maps and HFS overflow extents. Recovery and reconstruction can
+still take time; on-demand browsing is not a universal subsecond guarantee.

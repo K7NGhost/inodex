@@ -67,6 +67,15 @@ impl<'a> Reader<'a> {
         map: Option<&Mapping>,
         fixed: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.tree_selected(root, map, fixed, None)
+    }
+    fn tree_selected(
+        &mut self,
+        root: u64,
+        map: Option<&Mapping>,
+        fixed: bool,
+        target: Option<(u64, u8, u8)>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut todo = vec![(root, 0usize, None)];
         let mut seen = HashSet::new();
         let mut out = vec![];
@@ -114,6 +123,7 @@ impl<'a> Reader<'a> {
             if keybase > end {
                 return Err(bad("APFS B-tree key area"));
             }
+            let mut records = Vec::with_capacity(count);
             for i in 0..count {
                 let entry = ts + i * width;
                 let ko = u16le(&d, entry)? as usize;
@@ -141,11 +151,31 @@ impl<'a> Reader<'a> {
                 }
                 let key = bytes(&d, ks, kl)?;
                 let value = bytes(&d, vs, vl)?;
+                records.push((key, value));
+            }
+            for (i, &(key, value)) in records.iter().enumerate() {
+                let packed = u64le(key, 0)?;
+                let prefix = (packed & MASK, (packed >> 60) as u8);
+                if let Some((oid, first, last)) = target {
+                    let next = records
+                        .get(i + 1)
+                        .map(|(k, _)| u64le(k, 0).map(|k| (k & MASK, (k >> 60) as u8)))
+                        .transpose()?;
+                    if next.is_some_and(|next| next < prefix) {
+                        return Err(bad("APFS unsorted B-tree prefixes"));
+                    }
+                    if level == 0 && (prefix < (oid, first) || prefix > (oid, last))
+                        || level > 0
+                            && (prefix > (oid, last) || next.is_some_and(|n| n < (oid, first)))
+                    {
+                        continue;
+                    }
+                }
                 if level > 0 {
                     todo.push((u64le(value, 0)?, depth + 1, Some(level)));
                 } else {
                     budget = budget
-                        .checked_add(kl + vl + 48)
+                        .checked_add(key.len() + value.len() + 48)
                         .ok_or(Error::ResourceLimit("APFS tree records"))?;
                     if budget > self.limits.max_metadata_bytes
                         || out.len() >= self.limits.max_directory_entries
@@ -425,7 +455,7 @@ fn open_selected(
         reader.omap(omap)?
     };
     let root = u64le(&sb, 136)?;
-    let records = reader.tree(root, Some(&map), false)?;
+    let xid = reader.xid;
     let block = reader.block;
     let total = reader.total;
     let mut fs = IndexedFs::new(
@@ -441,192 +471,272 @@ fn open_selected(
         limits,
     );
     fs.ascii_fold = features & 1 != 0;
-    let mut streams: BTreeMap<u64, Vec<Run>> = BTreeMap::new();
-    let mut private = BTreeMap::new();
-    let mut sparse = HashSet::new();
-    let mut edges = vec![];
-    let mut attrs = vec![];
-    for (k, v) in records {
-        let key = u64le(&k, 0)?;
-        let id = key & MASK;
-        match key >> 60 {
-            3 => {
-                bytes(&v, 0, 92)?;
-                let mut m = metadata(id, u16le(&v, 80)?, 0);
-                m.uid = Some(u32le(&v, 72)?);
-                m.gid = Some(u32le(&v, 76)?);
-                if m.kind != FileKind::Directory {
-                    m.links = u32le(&v, 56)?;
-                }
-                let time = |at| -> Result<Option<super::Timestamp>> {
-                    let n = u64le(&v, at)? as i64;
-                    Ok(Some(utc(
-                        n.div_euclid(1_000_000_000),
-                        n.rem_euclid(1_000_000_000) as u32,
-                    )?))
-                };
-                m.times = Times {
-                    created: time(16)?,
-                    modified: time(24)?,
-                    changed: time(32)?,
-                    accessed: time(40)?,
-                };
-                if v.len() > 92 {
-                    let n = u16le(&v, 92)? as usize;
-                    let mut data_at = 96 + n * 4;
-                    bytes(&v, 96, n * 4)?;
-                    for i in 0..n {
-                        let desc = 96 + i * 4;
-                        let len = u16le(&v, desc + 2)? as usize;
-                        let field = bytes(&v, data_at, len)?;
-                        if v[desc] == 8 {
-                            m.size = u64le(field, 0)?;
-                        }
-                        data_at = data_at
-                            .checked_add(len.div_ceil(8) * 8)
-                            .ok_or_else(|| bad("APFS extended field size"))?;
-                    }
-                }
-                let mut d = Data {
-                    size: m.size,
-                    ..Data::default()
-                };
-                if u32le(&v, 68)? & 0x20 != 0 {
-                    d.unsupported = Some("APFS compressed file".into());
-                }
-                private.insert(id, u64le(&v, 8)?);
-                if u64le(&v, 48)? & 0x200 != 0 {
-                    sparse.insert(id);
-                }
-                fs.insert(node(m, d))?;
-            }
-            8 => {
-                let logical = u64le(&k, 8)?;
-                let packed = u64le(&v, 0)?;
-                let length = packed & 0x00ff_ffff_ffff_ffff;
-                if packed >> 56 != 0 {
-                    return Err(Error::Unsupported("APFS extent flags".into()));
-                }
-                let p = u64le(&v, 8)?;
-                let physical = if p == 0 {
-                    None
-                } else {
-                    Some(
-                        p.checked_mul(block)
-                            .ok_or_else(|| bad("APFS extent offset"))?,
-                    )
-                };
-                let list = streams.entry(id).or_default();
-                if list.len() >= fs.limits.max_chain_length {
-                    return Err(Error::ResourceLimit("APFS extents"));
-                }
-                list.push(Run {
-                    logical,
-                    physical,
-                    length,
-                });
-            }
-            9 => {
-                let (at, len) = if features & 9 != 0 {
-                    (12, (u32le(&k, 8)? & 0x3ff) as usize)
-                } else {
-                    (10, u16le(&k, 8)? as usize)
-                };
-                let name = text(bytes(&k, at, len)?)?;
-                edges.push((id, u64le(&v, 0)?, name));
-            }
-            4 => {
-                let len = u16le(&k, 8)? as usize;
-                let name = text(bytes(&k, 10, len)?)?;
-                let flags = u16le(&v, 0)?;
-                let length = u16le(&v, 2)? as usize;
-                let payload = bytes(&v, 4, length)?.to_vec();
-                attrs.push((id, name, flags, payload));
-            }
-            _ => {}
-        }
-    }
-    for (id, stream) in private {
-        if let Some(runs) = streams.get(&stream) {
-            fs.reserve_data(runs.len() * 32)?;
-            fs.nodes
-                .get_mut(&id)
-                .unwrap()
-                .data
-                .get_mut("")
-                .unwrap()
-                .runs = runs.clone();
-        }
-    }
-    for (id, name, flags, payload) in attrs {
-        let Some(n) = fs.nodes.get_mut(&id) else {
-            continue;
-        };
-        let mut d = Data::default();
-        if flags & 2 != 0 {
-            d.size = payload.len() as u64;
-            d.inline = Some(payload);
-        } else if flags & 1 != 0 {
-            let stream = u64le(&payload, 0)?;
-            d.size = u64le(&payload, 8)?;
-            d.runs = streams.get(&stream).cloned().unwrap_or_default();
-        } else {
-            continue;
-        }
-        if name == "com.apple.fs.symlink" {
-            if d.inline.is_none() {
-                if d.size > fs.limits.max_metadata_bytes as u64 {
-                    return Err(Error::ResourceLimit("APFS symlink bytes"));
-                }
-                let mut value = vec![0; d.size as usize];
-                read_data(fs.image, &d, 0, &mut value)?;
-                d.inline = Some(value);
-                d.runs.clear();
-            }
-            if let Some(inline) = d.inline.as_mut()
-                && inline.last() == Some(&0)
-            {
-                inline.pop();
-                d.size = inline.len() as u64;
-            }
-            n.meta.size = d.size;
-            n.data.insert(String::new(), d);
-        } else {
-            n.meta.streams.push(StreamInfo {
-                name: name.clone(),
-                size: d.size,
-                resident: d.inline.is_some(),
-                compressed: false,
-                encrypted: false,
-            });
-            n.data.insert(name, d);
-        }
-    }
-    if !fs.nodes.contains_key(&2) {
-        return Err(bad("APFS root inode missing"));
-    }
-    super::decmpfs::apply(&mut fs)?;
-    for (&id, n) in &fs.nodes {
-        let d = &n.data[""];
-        if d.size != 0
-            && d.inline.is_none()
-            && d.compressed.is_none()
-            && d.runs.is_empty()
-            && d.unsupported.is_none()
-            && !sparse.contains(&id)
-        {
-            return Err(bad("APFS file data stream has no extents"));
-        }
-    }
-    if edges.iter().any(|(p, _, _)| *p == 1) && !fs.nodes.contains_key(&1) {
-        fs.insert(node(metadata(1, 0x4000, 0), Data::default()))?;
-    }
-    for (p, id, name) in edges {
-        if p == 1 && id == 2 {
-            continue;
-        }
-        fs.link(p, id, name, None)?;
+    let mut loader = DirectoryLoader {
+        root,
+        map,
+        block,
+        total,
+        xid,
+        features,
+    };
+    loader.inode(&mut fs, 2)?;
+    if fs.nodes[&2].meta.kind != FileKind::Directory {
+        return Err(bad("APFS root is not a directory"));
     }
     fs.validate()?;
+    fs.loader = Some(Box::new(loader));
     Ok(fs)
+}
+struct DirectoryLoader {
+    root: u64,
+    map: Mapping,
+    block: u64,
+    total: u64,
+    xid: u64,
+    features: u64,
+}
+impl DirectoryLoader {
+    fn records(
+        &self,
+        fs: &mut IndexedFs<'_>,
+        id: u64,
+        first: u8,
+        last: u8,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        Reader {
+            image: fs.image,
+            block: self.block,
+            total: self.total,
+            xid: self.xid,
+            limits: fs.limits.clone(),
+        }
+        .tree_selected(self.root, Some(&self.map), false, Some((id, first, last)))
+    }
+    fn inode(&mut self, fs: &mut IndexedFs<'_>, id: u64) -> Result<()> {
+        if fs.nodes.contains_key(&id) {
+            return Ok(());
+        }
+        let records = self.records(fs, id, 3, 4)?;
+        let block = self.block;
+        let loader = &*self;
+        let mut streams: BTreeMap<u64, Vec<Run>> = BTreeMap::new();
+        let mut private = BTreeMap::new();
+        let mut sparse = HashSet::new();
+
+        let mut attrs = vec![];
+        for (k, v) in records {
+            let key = u64le(&k, 0)?;
+            let id = key & MASK;
+            match key >> 60 {
+                3 => {
+                    bytes(&v, 0, 92)?;
+                    let mut m = metadata(id, u16le(&v, 80)?, 0);
+                    m.uid = Some(u32le(&v, 72)?);
+                    m.gid = Some(u32le(&v, 76)?);
+                    if m.kind != FileKind::Directory {
+                        m.links = u32le(&v, 56)?;
+                    }
+                    let time = |at| -> Result<Option<super::Timestamp>> {
+                        let n = u64le(&v, at)? as i64;
+                        Ok(Some(utc(
+                            n.div_euclid(1_000_000_000),
+                            n.rem_euclid(1_000_000_000) as u32,
+                        )?))
+                    };
+                    m.times = Times {
+                        created: time(16)?,
+                        modified: time(24)?,
+                        changed: time(32)?,
+                        accessed: time(40)?,
+                    };
+                    if v.len() > 92 {
+                        let n = u16le(&v, 92)? as usize;
+                        let mut data_at = 96 + n * 4;
+                        bytes(&v, 96, n * 4)?;
+                        for i in 0..n {
+                            let desc = 96 + i * 4;
+                            let len = u16le(&v, desc + 2)? as usize;
+                            let field = bytes(&v, data_at, len)?;
+                            if v[desc] == 8 {
+                                m.size = u64le(field, 0)?;
+                            }
+                            data_at = data_at
+                                .checked_add(len.div_ceil(8) * 8)
+                                .ok_or_else(|| bad("APFS extended field size"))?;
+                        }
+                    }
+                    let mut d = Data {
+                        size: m.size,
+                        ..Data::default()
+                    };
+                    if u32le(&v, 68)? & 0x20 != 0 {
+                        d.unsupported = Some("APFS compressed file".into());
+                    }
+                    private.insert(id, u64le(&v, 8)?);
+                    if u64le(&v, 48)? & 0x200 != 0 {
+                        sparse.insert(id);
+                    }
+                    fs.insert(node(m, d))?;
+                }
+                4 => {
+                    let len = u16le(&k, 8)? as usize;
+                    let name = text(bytes(&k, 10, len)?)?;
+                    let flags = u16le(&v, 0)?;
+                    let length = u16le(&v, 2)? as usize;
+                    let payload = bytes(&v, 4, length)?.to_vec();
+                    attrs.push((id, name, flags, payload));
+                }
+                _ => {}
+            }
+        }
+        let needed: HashSet<_> = private
+            .values()
+            .copied()
+            .chain(
+                attrs
+                    .iter()
+                    .filter(|(_, _, flags, _)| flags & 1 != 0)
+                    .map(|(_, _, _, payload)| u64le(payload, 0))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+            .collect();
+        for stream in needed {
+            if let std::collections::btree_map::Entry::Vacant(entry) = streams.entry(stream) {
+                let records = loader.records(fs, stream, 8, 8)?;
+                let mut runs = vec![];
+                for (k, v) in records {
+                    if u64le(&k, 0)? >> 60 != 8 {
+                        continue;
+                    }
+                    let packed = u64le(&v, 0)?;
+                    if packed >> 56 != 0 {
+                        return Err(Error::Unsupported("APFS extent flags".into()));
+                    }
+                    let physical = u64le(&v, 8)?;
+                    runs.push(Run {
+                        logical: u64le(&k, 8)?,
+                        physical: if physical == 0 {
+                            None
+                        } else {
+                            Some(
+                                physical
+                                    .checked_mul(block)
+                                    .ok_or_else(|| bad("APFS extent offset"))?,
+                            )
+                        },
+                        length: packed & 0x00ff_ffff_ffff_ffff,
+                    });
+                    if runs.len() > fs.limits.max_chain_length {
+                        return Err(Error::ResourceLimit("APFS extents"));
+                    }
+                }
+                entry.insert(runs);
+            }
+        }
+        for (id, stream) in private {
+            if let Some(runs) = streams.get(&stream) {
+                fs.reserve_data(runs.len() * 32)?;
+                fs.nodes
+                    .get_mut(&id)
+                    .unwrap()
+                    .data
+                    .get_mut("")
+                    .unwrap()
+                    .runs = runs.clone();
+            }
+        }
+        for (id, name, flags, payload) in attrs {
+            let Some(n) = fs.nodes.get_mut(&id) else {
+                continue;
+            };
+            let mut d = Data::default();
+            if flags & 2 != 0 {
+                d.size = payload.len() as u64;
+                d.inline = Some(payload);
+            } else if flags & 1 != 0 {
+                let stream = u64le(&payload, 0)?;
+                d.size = u64le(&payload, 8)?;
+                d.runs = streams.get(&stream).cloned().unwrap_or_default();
+            } else {
+                continue;
+            }
+            if name == "com.apple.fs.symlink" {
+                if d.inline.is_none() {
+                    if d.size > fs.limits.max_metadata_bytes as u64 {
+                        return Err(Error::ResourceLimit("APFS symlink bytes"));
+                    }
+                    let mut value = vec![0; d.size as usize];
+                    read_data(fs.image, &d, 0, &mut value)?;
+                    d.inline = Some(value);
+                    d.runs.clear();
+                }
+                if let Some(inline) = d.inline.as_mut()
+                    && inline.last() == Some(&0)
+                {
+                    inline.pop();
+                    d.size = inline.len() as u64;
+                }
+                n.meta.size = d.size;
+                n.data.insert(String::new(), d);
+            } else {
+                n.meta.streams.push(StreamInfo {
+                    name: name.clone(),
+                    size: d.size,
+                    resident: d.inline.is_some(),
+                    compressed: false,
+                    encrypted: false,
+                });
+                n.data.insert(name, d);
+            }
+        }
+
+        if !fs.nodes.contains_key(&id) {
+            return Err(Error::NotFound(format!("APFS inode {id}")));
+        }
+        super::decmpfs::apply(fs, &[id])?;
+        for (&id, n) in fs.nodes.range(id..=id) {
+            let d = &n.data[""];
+            if d.size != 0
+                && d.inline.is_none()
+                && d.compressed.is_none()
+                && d.runs.is_empty()
+                && d.unsupported.is_none()
+                && !sparse.contains(&id)
+            {
+                return Err(bad("APFS file data stream has no extents"));
+            }
+        }
+
+        Ok(())
+    }
+}
+impl Loader for DirectoryLoader {
+    fn load(&mut self, fs: &mut IndexedFs<'_>, id: u64, directory: bool) -> Result<()> {
+        self.inode(fs, id)?;
+        if !directory {
+            return fs.validate();
+        }
+        if fs.nodes[&id].meta.kind != FileKind::Directory {
+            return Err(Error::NotDirectory(id.to_string()));
+        }
+        let mut edges = vec![];
+        for (k, v) in self.records(fs, id, 9, 9)? {
+            if u64le(&k, 0)? >> 60 != 9 {
+                continue;
+            }
+            let (at, len) = if self.features & 9 != 0 {
+                (12, (u32le(&k, 8)? & 0x3ff) as usize)
+            } else {
+                (10, u16le(&k, 8)? as usize)
+            };
+            let name = text(bytes(&k, at, len)?)?;
+            let child = u64le(&v, 0)?;
+            self.inode(fs, child)?;
+            edges.push((child, name));
+        }
+        for (child, name) in edges {
+            fs.link(id, child, name, None)?;
+        }
+        fs.validate()
+    }
 }

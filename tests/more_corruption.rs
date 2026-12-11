@@ -14,7 +14,27 @@ fn image(name: &str) -> Vec<u8> {
 }
 #[track_caller]
 fn rejected(d: Vec<u8>) {
-    assert!(FileSystem::open(&mut Memory::new(d)).is_err());
+    // A lazy mount validates only the metadata it reads. Unopened corruption
+    // must still fail a complete enumeration instead of becoming a partial tree.
+    let mut image = Memory::new(d);
+    let result = (|| -> inodex::Result<()> {
+        let mut fs = FileSystem::open(&mut image)?;
+        let mut todo = vec![fs.info().root_id];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            for entry in fs.read_dir(id)? {
+                fs.metadata(entry.id)?;
+                if entry.kind == inodex::filesystem::FileKind::Directory {
+                    todo.push(entry.id);
+                }
+            }
+        }
+        Ok(())
+    })();
+    assert!(result.is_err());
 }
 fn apfs_checksum(d: &mut [u8], block: usize) {
     let at = block * 4096;
