@@ -193,3 +193,53 @@ fn encrypted_volumes_require_explicit_unlock_instead_of_parsing_bait_fat() {
         );
     }
 }
+
+#[test]
+fn detect_reports_variant_state_and_protectors_without_credentials() {
+    use inodex::bitlocker::{Protector, Variant, detect};
+    let found = detect(&mut Memory::new(fixture("bitlocker-8004.raw")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.variant, Variant::Windows7);
+    assert_eq!(found.metadata_version, Some(2));
+    assert_eq!(found.method, Some(0x8004));
+    assert_eq!(found.encryption_state, Some((4, 4)));
+    assert!(found.protectors.contains(&Protector::ClearKey));
+    assert!(found.protectors.contains(&Protector::RecoveryPassword));
+    assert!(found.clear_key() && !found.requires_key() && found.fully_encrypted());
+
+    let found = detect(&mut Memory::new(fixture("bdetogo-selected.raw")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.variant, Variant::ToGo);
+    assert_eq!(found.method, Some(0x8000));
+    assert!(found.protectors.contains(&Protector::Password));
+    assert!(!found.clear_key() && found.requires_key());
+    assert!(found.protectors.iter().any(|p| p.unlockable()));
+}
+
+#[test]
+fn detect_ignores_non_bitlocker_and_tolerates_damaged_metadata() {
+    use inodex::bitlocker::detect;
+    assert!(detect(&mut Memory::new(vec![0; 4096])).unwrap().is_none());
+    assert!(detect(&mut Memory::new(vec![0; 100])).unwrap().is_none());
+    let mut ntfs = vec![0; 4096];
+    ntfs[3..11].copy_from_slice(b"NTFS    ");
+    assert!(detect(&mut Memory::new(ntfs)).unwrap().is_none());
+
+    // Every metadata copy destroyed: still flagged as BitLocker, protectors unknown.
+    let mut data = fixture("bitlocker-8004.raw");
+    for i in 0..3 {
+        let at = u64::from_le_bytes(data[176 + i * 8..184 + i * 8].try_into().unwrap()) as usize;
+        data[at] = 0;
+    }
+    let found = detect(&mut Memory::new(data)).unwrap().unwrap();
+    assert!(found.protectors.is_empty() && found.method.is_none());
+    assert!(found.requires_key());
+
+    // First copy damaged: later copies still yield protectors.
+    let mut data = fixture("bitlocker-8004.raw");
+    let at = u64::from_le_bytes(data[176..184].try_into().unwrap()) as usize;
+    data[at] = 0;
+    assert!(detect(&mut Memory::new(data)).unwrap().unwrap().clear_key());
+}

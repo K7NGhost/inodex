@@ -185,16 +185,16 @@ impl<'a> FileSystem<'a> {
         }
         if image.len() >= 512 {
             let boot = read_vec(image, 0, 512)?;
-            if &boot[3..11] == b"-FVE-FS-"
-                || boot[424..440]
-                    == [
-                        0x3b, 0xd6, 0x67, 0x49, 0x29, 0x2e, 0xd8, 0x4a, 0x83, 0x99, 0xf6, 0xa3,
-                        0x39, 0xe3, 0xd0, 0x01,
-                    ]
-            {
-                return Err(Error::Unsupported(
-                    "BitLocker volume requires an explicit credential/decrypted view".into(),
-                ));
+            if let Some(found) = crate::bitlocker::detect(image)? {
+                let protectors = if found.protectors.is_empty() {
+                    "unreadable metadata".to_owned()
+                } else {
+                    format!("protectors {:?}", found.protectors)
+                };
+                return Err(Error::Unsupported(format!(
+                    "BitLocker volume ({:?}, {protectors}) requires an explicit credential/decrypted view",
+                    found.variant
+                )));
             }
             if &boot[3..11] == b"NTFS    " {
                 return Ntfs::open(image, limits).map(Self::Ntfs);

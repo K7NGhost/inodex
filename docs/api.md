@@ -252,7 +252,10 @@ The shared filesystem facade exposes NTFS-specific `security`, `ntfs_details`,
 Unsupported filesystems return errors for these methods. Recovery is
 conservative and cannot guarantee that deleted content survived reuse.
 The `filesystem::apfs` module provides volume and snapshot selection;
-`bitlocker` provides an explicitly credentialed decrypted view;
+`bitlocker` provides an explicitly credentialed decrypted view, and
+`bitlocker::detect` reports a volume's variant, encryption state and key
+protectors without a credential (`Detection::requires_key` is false only when a
+clear-key protector exists);
 `acquisition` provides logical snapshots. Refer to their Rust API signatures
 for options and result types. Filesystem-family support does not imply support
 for every feature or format variant.

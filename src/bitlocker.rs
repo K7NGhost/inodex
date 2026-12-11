@@ -373,6 +373,177 @@ fn fvek(data: &[u8], credential: Credential<'_>, method: u16) -> Result<Zeroizin
     }
     Ok(Zeroizing::new(plain[12..].to_vec()))
 }
+const IDENTIFIER: [u8; 16] = [
+    0x3b, 0xd6, 0x67, 0x49, 0x29, 0x2e, 0xd8, 0x4a, 0x83, 0x99, 0xf6, 0xa3, 0x39, 0xe3, 0xd0, 0x01,
+];
+
+/// BitLocker volume header flavour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Variant {
+    /// Windows Vista (metadata version 1). Detected only; [`BitLocker::open`] rejects it.
+    Vista,
+    /// Windows 7 and later fixed/OS volumes (`-FVE-FS-` header).
+    Windows7,
+    /// BitLocker To Go removable volume (FAT discovery volume header).
+    ToGo,
+}
+
+/// A VMK key protector as recorded in the FVE metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Protector {
+    /// Unprotected VMK (BitLocker suspended / awaiting activation): no credential needed.
+    ClearKey,
+    Tpm,
+    /// External startup key (`.BEK` file).
+    StartupKey,
+    TpmAndPin,
+    RecoveryPassword,
+    Password,
+    Unknown(u16),
+}
+impl Protector {
+    fn from_raw(value: u16) -> Self {
+        match value {
+            0x0000 => Self::ClearKey,
+            0x0100 => Self::Tpm,
+            0x0200 => Self::StartupKey,
+            0x0500 => Self::TpmAndPin,
+            0x0800 => Self::RecoveryPassword,
+            0x2000 => Self::Password,
+            other => Self::Unknown(other),
+        }
+    }
+    /// Whether [`BitLocker::open`] has a [`Credential`] that can satisfy this protector.
+    pub fn unlockable(self) -> bool {
+        matches!(
+            self,
+            Self::ClearKey | Self::RecoveryPassword | Self::Password
+        )
+    }
+}
+
+/// Result of a credential-free BitLocker probe.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Detection {
+    pub variant: Variant,
+    /// FVE metadata version, when a metadata block was readable.
+    pub metadata_version: Option<u16>,
+    /// Encryption method (0x8000-0x8005), when a metadata block was readable.
+    pub method: Option<u16>,
+    /// Current and next encryption state (v2 metadata). `(4, 4)` is fully encrypted;
+    /// other values indicate conversion in progress or a paused conversion.
+    pub encryption_state: Option<(u16, u16)>,
+    /// VMK protectors in metadata order. Empty when no metadata copy was readable.
+    pub protectors: Vec<Protector>,
+}
+impl Detection {
+    /// A clear-key protector exists, so the volume opens with [`Credential::ClearKey`].
+    pub fn clear_key(&self) -> bool {
+        self.protectors.contains(&Protector::ClearKey)
+    }
+    /// The examiner must supply a password, recovery password, startup key, VMK or FVEK.
+    pub fn requires_key(&self) -> bool {
+        !self.clear_key()
+    }
+    pub fn fully_encrypted(&self) -> bool {
+        self.encryption_state.is_none_or(|state| state == (4, 4))
+    }
+}
+
+/// Tolerant metadata entry walk for probing: stops at the first malformed entry.
+fn probe_protectors(data: &[u8]) -> Vec<Protector> {
+    let mut result = vec![];
+    let mut at = 0;
+    while at + 8 <= data.len() && result.len() < 64 {
+        let size = usize::from(u16::from_le_bytes([data[at], data[at + 1]]));
+        if size < 8 || at + size > data.len() {
+            break;
+        }
+        let entry = &data[at..at + size];
+        let (kind, value) = (
+            u16::from_le_bytes([entry[2], entry[3]]),
+            u16::from_le_bytes([entry[4], entry[5]]),
+        );
+        if kind == 2 && value == 8 && size >= 8 + 28 {
+            result.push(Protector::from_raw(u16::from_le_bytes([
+                entry[8 + 26],
+                entry[8 + 27],
+            ])));
+        }
+        at += size;
+    }
+    result
+}
+
+/// Detects a BitLocker volume without any credential. Returns `Ok(None)` when the
+/// volume header is not BitLocker. Damaged metadata does not fail the probe: the
+/// detection is still returned with empty protectors so callers can flag the volume.
+/// Only I/O errors propagate.
+pub fn detect(image: &mut dyn DiskImage) -> Result<Option<Detection>> {
+    if image.len() < 512 {
+        return Ok(None);
+    }
+    let boot = read_vec(image, 0, 512)?;
+    let fve = &boot[3..11] == b"-FVE-FS-";
+    let variant = if fve && boot[160..176] == IDENTIFIER {
+        Variant::Windows7
+    } else if fve {
+        Variant::Vista
+    } else if boot[424..440] == IDENTIFIER {
+        Variant::ToGo
+    } else {
+        return Ok(None);
+    };
+    let offsets: Vec<u64> = match variant {
+        Variant::Windows7 | Variant::ToGo => {
+            let base = if variant == Variant::ToGo { 440 } else { 176 };
+            (0..3)
+                .map(|i| u64le(&boot, base + i * 8).unwrap_or(0))
+                .collect()
+        }
+        // Vista keeps the first metadata block's cluster number in the NTFS MFT-mirror field.
+        Variant::Vista => {
+            let cluster = u64::from(u16le(&boot, 11)?) * u64::from(boot[13]);
+            vec![u64le(&boot, 56)?.saturating_mul(cluster)]
+        }
+    };
+    let mut detection = Detection {
+        variant,
+        metadata_version: None,
+        method: None,
+        encryption_state: None,
+        protectors: vec![],
+    };
+    for at in offsets {
+        if at < 512 || at.checked_add(112).is_none_or(|end| end > image.len()) {
+            continue;
+        }
+        let header = read_vec(image, at, 112)?;
+        if &header[..8] != b"-FVE-FS-" {
+            continue;
+        }
+        let version = u16le(&header, 10)?;
+        let length = u32le(&header, 64)? as usize;
+        if !(48..=16 * 1024 * 1024).contains(&length) || at + 64 + length as u64 > image.len() {
+            continue;
+        }
+        let data = read_vec(image, at + 64, length)?;
+        detection.metadata_version = Some(version);
+        detection.method = Some(u16le(&header, 100)?);
+        if version == 2 {
+            detection.encryption_state = Some((u16le(&header, 12)?, u16le(&header, 14)?));
+        }
+        detection.protectors = probe_protectors(&data[48..]);
+        if !detection.protectors.is_empty() {
+            break;
+        }
+    }
+    Ok(Some(detection))
+}
+
 pub struct BitLocker<'a> {
     image: &'a mut dyn DiskImage,
     info: Info,
@@ -385,11 +556,7 @@ impl<'a> BitLocker<'a> {
     pub fn open(image: &'a mut dyn DiskImage, credential: Credential<'_>) -> Result<Self> {
         let boot = read_vec(image, 0, 512)?;
         let to_go = &boot[3..11] == b"MSWIN4.1";
-        let identifier = [
-            0x3b, 0xd6, 0x67, 0x49, 0x29, 0x2e, 0xd8, 0x4a, 0x83, 0x99, 0xf6, 0xa3, 0x39, 0xe3,
-            0xd0, 0x01,
-        ];
-        if boot[if to_go { 424 } else { 160 }..if to_go { 440 } else { 176 }] != identifier {
+        if boot[if to_go { 424 } else { 160 }..if to_go { 440 } else { 176 }] != IDENTIFIER {
             return Err(Error::Unsupported(
                 "BitLocker Vista/used-space-only/unknown volume identifier".into(),
             ));
